@@ -1,5 +1,7 @@
 # Contabilidad Casa V0.3.13 — código fuente genérico
 
+> **Informe actualizado para continuar este proyecto con otra IA (22/12/2026):** [INFORME TÉCNICO Y GUÍA DE CONTINUIDAD](docs/INFORME_TECNICO_PARA_OTRA_IA.md). Lee el informe antes de modificar el código: la rama `main` conserva V0.3.13 y la última entrega de código, V0.3.14, está en [`version/v0.3.14-windows`](https://github.com/cronos880-lang/Contabilidad_Casa/tree/version/v0.3.14-windows), con [instalador publicado](https://github.com/cronos880-lang/Contabilidad_Casa/releases/tag/v0.3.14). La publicación no acredita por sí sola una prueba en el Windows del usuario.
+
 Esta es la **versión genérica de la aplicación Windows V0.3.13**, separada de las contabilidades reales del usuario. La aplicación permite crear perfiles, registrar gastos e ingresos, exportar/restaurar copias ZIP y mostrar resúmenes. Incluye el código Python, la interfaz web local, el icono y una plantilla XLSX **sin importes ni perfiles**.
 
 ## Contenido
@@ -54,10 +56,10 @@ El código de Suite CAD V0.4 es independiente y no está incluido aquí.
 | `main` | Código fuente **V0.3.13** | Versión actual; no modificar al archivar |
 | [Release `V0.3.9-base`](https://github.com/cronos880-lang/Contabilidad_Casa/releases/tag/V0.3.9-base) | **Instalador Windows V0.3.9** | EXE publicado y SHA-256 coincidente |
 | [`historico/v0.3.9/`](historico/v0.3.9/) | Proyecto Inno Setup, BAT y comprobaciones del instalador | Histórico parcial en main |
-| Rama `historico/v0.3.9-fuentes` | Fuentes auténticas de V0.3.9 | **Pendiente de publicar** |
+| Rama [`historico/v0.3.9-fuentes`](https://github.com/cronos880-lang/Contabilidad_Casa/tree/historico/v0.3.9-fuentes) | Fuentes V0.3.9 | Publicadas; etiqueta `V0.3.9-base` apunta a esta rama |
 
-**Corrección pendiente de la Release:** el asset EXE es V0.3.9, pero la etiqueta `V0.3.9-base` apunta todavía al código actual V0.3.13. Por eso el `Source code (ZIP)` automático de esa Release **NO** representa V0.3.9.
+**Corrección histórica completada:** el asset EXE de V0.3.9 permanece publicado y la etiqueta `V0.3.9-base` apunta a su fuente histórica. El `Source code (ZIP)` de esa Release corresponde al histórico V0.3.9.
 
-Se ha preparado un paquete verificado con las **fuentes originales V0.3.9** y un script controlado de Git para Windows que publica una rama histórica independiente y corrige la etiqueta sin tocar `main` ni el EXE. La operación remota de la etiqueta requiere ejecutarla en un Git autenticado; no está completada en GitHub.
+La rama histórica y la etiqueta se verificaron en GitHub. La publicación mantiene independiente el código actual y conserva el EXE de V0.3.9.
 
 Los datos reales de cada contabilidad se guardan fuera del programa y **no** se distribuyen en el código fuente. Para la versión actual, `COMPILAR_PORTABLE_WINDOWS.bat` crea V0.3.13, no V0.3.9. 
