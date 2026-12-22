@@ -95,12 +95,41 @@ def _validate_ledger_bytes(b):
             except (ValueError, ArithmeticError) as ex:
                 raise ValueError('Un ingreso mensual no es un número válido.') from ex
 
+    _validate_extra(data.get('nube', {}))
     for item in data['items']:
         if 'categoryId' in item:
             category_id=item['categoryId']
             if category_id not in ids and category_id not in {f'base-{row}' for row in range(9, 36)}:
                 raise ValueError('Una compra usa una categoría que no existe.')
     return data
+
+
+def _validate_extra(extra):
+    """Bancos desde 2027, años desde 2028 y saldos al empezar cada año."""
+    def amount(v):
+        if v is None:
+            return True
+        try:
+            return isinstance(v, (str, int, float)) and not isinstance(v, bool) and abs(float(v)) <= 1e9
+        except ValueError:
+            return False
+
+    def amounts(d, key):
+        return isinstance(d, dict) and all(re.fullmatch(key, k) and amount(v) for k, v in d.items())
+
+    ok = isinstance(extra, dict) and all(isinstance(extra.get(k, {}), dict) for k in ('cmp', 'bancos', 'meses'))
+    ok = ok and all(re.fullmatch(r'20\d\d', y) and amounts(x, '[ab]') for y, x in extra.get('cmp', {}).items())
+    ok = ok and all(re.fullmatch(r'20\d\d-(0[1-9]|1[0-2])', k) and amounts(x, '[ab]') for k, x in extra.get('bancos', {}).items())
+    for key, m in extra.get('meses', {}).items() if ok else ():
+        ok = (ok and re.fullmatch(r'20\d\d-(0[1-9]|1[0-2])', key) and int(key[:4]) >= 2028 and isinstance(m, dict)
+              and amounts(m.get('v', {}), r'9|[12]\d|3[0-5]') and amounts(m.get('inc', {}), '38|39|40')
+              and amounts(m.get('bk', {}), '[ab]') and amounts(m.get('cb', {}), r'[0-9a-f-]{36}')
+              and isinstance(m.get('mv', {}), dict)
+              and all(isinstance(x, dict) and type(x.get('row')) is int and (x['row'] == 0 or 9 <= x['row'] <= 35)
+                      and isinstance(x.get('description'), str) and str(x.get('date', ''))[:7] == key
+                      and x.get('amount') is not None and amount(x['amount']) for x in m.get('mv', {}).values()))
+    if not ok:
+        raise ValueError('Los datos de bancos o de años nuevos de la copia no son válidos.')
 
 
 def _empty_ledger():

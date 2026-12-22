@@ -154,3 +154,7 @@ button:disabled{cursor:not-allowed;opacity:.46}
 @media(max-width:780px){.donut-layout-refined{grid-template-columns:1fr;gap:10px}.donut-svg-refined{max-width:270px}.monthly-category-legend{max-height:none;overflow:visible}.chart-card-polished .chart-body{padding:16px}}
 @media(max-width:600px){.chart-banks-svg{min-width:710px}.chart-comparison-svg{min-width:620px}.donut-legend-refined .donut-legend-item{grid-template-columns:minmax(0,1fr) auto auto}.donut-legend-refined small{grid-column:auto}}
 @media(prefers-reduced-motion:reduce){.donut-segment,.donut-legend-refined .donut-legend-item,.chart-bank-bar{transition:none!important}}
+
+/* V0.3.15: saldos al empezar cada año. */
+.year-start{margin-top:30px}.year-start>p{margin:0 0 10px;line-height:1.6}
+.year-add{display:flex;gap:9px;margin-top:12px}.year-add input{width:120px;border:1px solid #d9e1ed;border-radius:8px;padding:9px 11px}

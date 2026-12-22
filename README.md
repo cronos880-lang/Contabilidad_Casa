@@ -1,3 +1,5 @@
+> **Esta rama contiene la V0.3.15.** Cambios, instalación y pruebas: [INSTALACION_WINDOWS_V0.3.15.md](INSTALACION_WINDOWS_V0.3.15.md). Lo que sigue describe la V0.3.13.
+
 # Contabilidad Casa V0.3.13 — código fuente genérico
 
 Esta es la **versión genérica de la aplicación Windows V0.3.13**, separada de las contabilidades reales del usuario. La aplicación permite crear perfiles, registrar gastos e ingresos, exportar/restaurar copias ZIP y mostrar resúmenes. Incluye el código Python, la interfaz web local, el icono y una plantilla XLSX **sin importes ni perfiles**.

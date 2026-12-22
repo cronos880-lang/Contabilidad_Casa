@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
-  const state = {year: new Date().getFullYear(), month: new Date().getMonth()+1, tab: 'expenses', data: null, annual: new Map(), dirty: new Map(), details: null, busy: false, detailBusy:false, editDetailId:null, detailCategory:'base-31', profileId:null, profileName:null, folder:null};
+  const state = {year: new Date().getFullYear(), month: new Date().getMonth()+1, tab: 'expenses', data: null, annual: new Map(), dirty: new Map(), details: null, busy: false, detailBusy:false, editDetailId:null, detailCategory:'base-31', profileId:null, profileName:null, folder:null, cmpYears:[]};
   const euro = new Intl.NumberFormat('es-ES', {style:'currency', currency:'EUR', minimumFractionDigits:2, maximumFractionDigits:2});
   const groups = [
     {label:'Recibos e impuestos', start:9, end:15},
@@ -218,6 +218,7 @@
     try{
       $('content').innerHTML = '<div class="empty-state"><div class="empty-icon">⌛</div><div>Cargando datos...</div></div>';
       state.data = await fetchJSON(`/api/info?year=${state.year}&month=${state.month}`);
+      fillYears();
       await ensureAnnualIfNeeded();
       await ensureDetailsIfNeeded(true);
       render();
@@ -499,17 +500,12 @@
     variable.innerHTML = `<div class="group-title">Ingreso variable de ${state.data.monthName.toLowerCase()}</div>`;
     state.data.incomes.filter(x=>x.scope==='extra').forEach(x=>variable.appendChild(entry('Ingreso extra',x.value,'income:'+x.row,{nonnegative:true})));
     $('content').appendChild(variable);
-    if(state.year===2027) addNotice('La aplicación suma los ingresos habituales y los extras. Algunas fórmulas antiguas del Excel de 2027 no incluyen todavía todos esos importes.', 'warning');
     addSummary('Ingresos de este mes', liveTotals().incomes, 'incomes');
   }
   function renderBanks(){
     $('sectionTitle').textContent = `Cuentas bancarias · ${state.data.monthName} ${state.year}`;
     $('sectionHint').textContent = 'Apunta el saldo de cada banco para ver cómo evolucionan tus ahorros.';
     $('panelTools').hidden = true;
-    if(!state.data.bankAvailable){
-      addNotice('De momento el seguimiento mensual de bancos solo está preparado en tu Excel para 2026.', 'warning');
-      return;
-    }
     addNotice('Si un mes está pendiente, déjalo vacío. Un 0 puede dar a entender que el mes ya está cerrado.');
     const group = document.createElement('div');
     group.className = 'group';
@@ -519,12 +515,39 @@
     const b = state.data.banks.map(x=>rowValue('bank',x.row,x.value));
     const ready = b.length===2 && b.every(x=>x!==null && x!==0 && Number.isFinite(x));
     addSummary('Saldo total de las dos cuentas', ready ? b[0]+b[1] : null, 'banks');
+    renderYearStart();
+  }
+  // Saldos para «Comparación entre años».
+  function renderYearStart(){
+    const known=new Map(state.data.bankComparison.map(x=>[x.year,x]));
+    const years=[...new Set([...known.keys(),String(state.year),...state.cmpYears])].sort();
+    const box=document.createElement('div');box.className='group year-start';
+    box.append(makeTag('div','Saldos al empezar cada año','group-title'),
+      makeTag('p','Se usan en «Comparación entre años». Si los dejas vacíos se toma el saldo de diciembre del año anterior, cuando esté apuntado.','detail-muted'));
+    for(const y of years){
+      const x=known.get(y);
+      state.data.banks.forEach((b,i)=>{
+        const value=x?(i?x.sabadell:x.caixa):null, key=`cmp:${y}:${i?'b':'a'}`;
+        const row=entry(`${y} · ${b.name}`,x&&!x.auto?value:null,key);
+        const input=row.querySelector('input');input.id=key;
+        if(x&&x.auto)input.placeholder=formAmount(value);
+        box.append(row);
+      });
+    }
+    const more=document.createElement('form');more.className='year-add';
+    const inp=document.createElement('input');inp.type='text';inp.inputMode='numeric';inp.maxLength=4;inp.placeholder='Ej.: 2025';inp.setAttribute('aria-label','Año que quieres añadir a la comparación');
+    const add=makeTag('button','Añadir otro año','detail-secondary');add.type='submit';more.append(inp,add);
+    more.addEventListener('submit',e=>{e.preventDefault();const y=inp.value.trim();
+      if(!/^20\d\d$/.test(y)){notify('Escribe un año de cuatro cifras.',true);return}
+      if(!state.cmpYears.includes(y))state.cmpYears.push(y);render();$(`cmp:${y}:a`)?.focus();});
+    box.append(more);$('content').append(box);
   }
 
   function summaryCard(label, value, sub=''){
     const card = document.createElement('div');
     card.className = 'annual-card';
-    card.innerHTML = `<div class="annual-label">${label}</div><div class="annual-value">${value}</div>${sub?`<div class="annual-sub">${sub}</div>`:''}`;
+    card.innerHTML = `<div class="annual-label">${label}</div><div class="annual-value">${value}</div>`;
+    if(sub)card.append(makeTag('div',sub,'annual-sub'));
     return card;
   }
   function renderAnnualHeader(data){
@@ -536,8 +559,8 @@
       summaryCard('Gastos acumulados', display(data.totals.expenses), 'Suma de los meses registrados'),
       summaryCard('Balance acumulado', display(data.totals.available), data.totals.available >= 0 ? 'Lo que ha sobrado hasta ahora' : 'Lo que ha faltado hasta ahora')
     );
-    if(data.bankAvailable && data.totals.bankTotal !== null){
-      wrap.append(summaryCard('Último saldo en bancos', display(data.totals.bankTotal), 'Suma de La Caixa y Sabadell'));
+    if(data.totals.bankTotal !== null){
+      wrap.append(summaryCard('Último saldo en bancos', display(data.totals.bankTotal), 'Suma de '+data.bankNames.join(' y ')));
     }
     $('content').appendChild(wrap);
   }
@@ -564,10 +587,6 @@
     const {card,body}=chartCard('1. Evolución de las cuentas bancarias',
       'Tres barras por mes: cada cuenta y su total. Debajo, la diferencia del total frente al mes anterior (verde si sube y rojo si baja).');
     card.classList.add('chart-card-polished');
-    if(!data.bankAvailable){
-      body.appendChild(emptyChart('Tu Excel todavía no tiene saldos bancarios mensuales para este año.'));
-      return card;
-    }
     const valid=months.filter(m=>m.bankTotal!==null);
     if(!valid.length){body.appendChild(emptyChart('Todavía no hay saldos bancarios registrados.'));return card;}
     const max=Math.max(1,...valid.map(m=>m.bankTotal));
@@ -624,10 +643,10 @@
   // Equivalente a la segunda gráfica del Excel: barras horizontales por año.
   function renderExcelYearComparison(data){
     const {card,body}=chartCard('2. Comparación entre años',
-      'Como en el Excel: compara las cuentas y su total al inicio de cada año registrado.');
+      'Compara las cuentas y su total al empezar cada año. Los saldos se apuntan en «Cuentas bancarias».');
     card.classList.add('chart-card-polished');
     const compare=(data.bankComparison||[]).filter(r=>r.caixa>0||r.sabadell>0);
-    if(!compare.length){body.appendChild(emptyChart('Aún no hay saldos iniciales por año para comparar.'));return card;}
+    if(!compare.length){body.appendChild(emptyChart('Aún no hay saldos iniciales por año. Apúntalos en «Cuentas bancarias», apartado «Saldos al empezar cada año».'));return card;}
     const colors=bankColors;
     const labels=[...(data.bankNames||['Cuenta 1','Cuenta 2']),'Total'];
     const values=compare.map(x=>[x.caixa,x.sabadell,x.caixa+x.sabadell]);
@@ -824,14 +843,14 @@
     for(const [key,val] of entries){
       const parsed = amount(val);
       if(Number.isNaN(parsed)){ notify('Revisa el importe del campo ' + key.replace(':',' ') + '.', true); return; }
-      if((key.startsWith('income:')||key.startsWith('bank:')) && parsed!==null && parsed<0){ notify('Los ingresos y saldos bancarios no pueden ser negativos.', true); return; }
+      if((key.startsWith('income:')||key.startsWith('bank:')||key.startsWith('cmp:')) && parsed!==null && parsed<0){ notify('Los ingresos y saldos bancarios no pueden ser negativos.', true); return; }
     }
     state.busy = true; refreshStatus();
     try{
       const obj = Object.fromEntries(entries);
       const response = await post('/api/save', {year:state.year, month:state.month, edits:obj});
       state.data = response.data;
-      state.annual.delete(state.year);
+      state.annual.clear();fillYears();
       state.details=null;
       if(state.tab === 'charts') await ensureAnnualIfNeeded(true);
       state.dirty.clear();
@@ -899,12 +918,14 @@ Para confirmar, escribe exactamente el nombre:`, '');
   }
   function fechaDeInicio(){
     // Fecha LOCAL de este ordenador en el instante de abrir una contabilidad.
-    // Por ahora el Excel dispone de las hojas 2026 y 2027.
     const ahora = new Date();
-    const anios = [...$selectYear.options].map(o => Number(o.value)).filter(Number.isFinite);
-    const anio = anios.includes(ahora.getFullYear())
-      ? ahora.getFullYear() : (anios.filter(y => y <= ahora.getFullYear()).pop() || anios[0]);
+    const anio = Math.max(2026, ahora.getFullYear());
     return {year:anio, month:ahora.getMonth()+1};
+  }
+  function fillYears(){
+    const years=state.data.years;
+    if($selectYear.options.length!==years.length)$selectYear.replaceChildren(...years.map(y=>new Option(y,y)));
+    $selectYear.value=String(state.year);
   }
   async function openProfile(profile){
     try{
@@ -913,7 +934,7 @@ Para confirmar, escribe exactamente el nombre:`, '');
       state.profileName=profile.name;
       state.dirty.clear();
       state.details=null;
-      state.annual.clear();
+      state.annual.clear();state.cmpYears=[];
       state.tab='expenses';
       const periodo = fechaDeInicio();
       state.year=periodo.year;state.month=periodo.month;
@@ -1016,9 +1037,10 @@ Para confirmar, escribe exactamente el nombre:`, '');
     });
   });
   $('save').addEventListener('click', save);
-  document.querySelector('a[href="/api/download"]').addEventListener('click', event => {
-    if(state.dirty.size && !confirm('Tienes cambios sin guardar. La descarga NO los incluirá. ¿Quieres continuar?')){event.preventDefault();return;}
-    event.currentTarget.href='/api/download?profile='+encodeURIComponent(state.profileId);
+  $('fullExcel').addEventListener('click', async() => {
+    if(state.dirty.size){ notify('Guarda primero los cambios pendientes.', true); return; }
+    try { const r=await post('/api/excel',{}); notify('Abriendo '+r.path); }
+    catch(e){ notify(e.message, true); }
   });
   $('openExcel').addEventListener('click', async() => {
     if(state.dirty.size){ notify('Guarda primero los cambios pendientes.', true); return; }

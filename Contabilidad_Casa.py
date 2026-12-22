@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contabilidad Casa V0.3.14 — interfaz local y edición conservadora de Cuentas.xlsx.
+"""Contabilidad Casa V0.3.15 — interfaz local y edición conservadora de Cuentas.xlsx.
 No necesita instalar librerías de terceros; conserva las fórmulas y partes del XLSX.
 """
 from __future__ import annotations
@@ -25,7 +25,8 @@ import copy
 import threading
 import webbrowser
 from datetime import timezone
-from perfiles import Profiles
+from perfiles import Profiles, _atomic_write as write_bytes_atomic
+import excel_completo
 
 ROOT = Path(__file__).resolve().parent
 XLSX = ROOT / "Cuentas.xlsx"
@@ -33,7 +34,7 @@ BACKUPS = ROOT / "Copias_seguridad"
 LEDGER = ROOT / "Gastos_detallados.json"
 DETAILED = {31: "Comida", 32: "Extras", 33: "Vacaciones"}
 STATIC = ROOT / "web"
-VERSION = "V0.3.14"
+VERSION = "V0.3.15"
 NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 MONTHS = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
 SHEETS = {2026: "xl/worksheets/sheet1.xml", 2027: "xl/worksheets/sheet2.xml"}
@@ -52,6 +53,163 @@ ROW = re.compile(r'<(?P<prefix>[A-Za-z_][\w.-]*:)?row\b[^>]*\br="(\d+)"[^>]*>.*?
 WRITE_LOCK = threading.RLock()
 TOKEN = secrets.token_urlsafe(32)
 PROFILES = None
+
+
+# --- Datos que el Excel original no puede guardar ---------------------------
+# Cuentas.xlsx solo tiene hojas para 2026 y 2027, y bancos para 2026. Lo demás
+# (bancos desde 2027, años desde 2028 y saldos al empezar cada año) viaja en la
+# clave «nube» de Gastos_detallados.json, con el mismo formato que la versión web.
+# V0.3.14 conserva esa clave sin leerla, así que las copias ZIP siguen siendo válidas.
+PERIOD = re.compile(r'(20\d\d)-(0[1-9]|1[0-2])')
+
+
+def valid_period(year, month=1):
+    return 2026 <= year <= 2099 and 1 <= month <= 12
+
+
+def sheet_key(year):
+    return SHEETS.get(year, f'nube:{year}')
+
+
+def extra_data(ledger):
+    e = ledger.setdefault('nube', {'v': 1})
+    for k in ('cmp', 'bancos', 'meses'):
+        e.setdefault(k, {})
+    return e
+
+
+def extra_years(ledger):
+    """Años desde 2028 que tienen algo guardado."""
+    years = {int(k[:4]) for k in ledger.get('nube', {}).get('meses', {})}
+    years |= {i['year'] for i in ledger['items']}
+    years |= {int(k[:4]) for part in ('customBases', 'monthlyIncomes') for k in ledger.get(part, {})}
+    return sorted(y for y in years if y not in SHEETS)
+
+
+def available_years(ledger):
+    last = max([2027, datetime.now().year + 1, *extra_years(ledger)])
+    return list(range(2026, min(last, 2099) + 1))
+
+
+def unfold_ledger(ledger):
+    """Lleva los años desde 2028 a las mismas listas que usan 2026 y 2027."""
+    groups_ok = {c.get('id') for c in ledger.get('categories', [])}
+    deleted = set(ledger.get('deletedBaseCategories', []))
+    for key, m in ledger.get('nube', {}).get('meses', {}).items():
+        year, month = int(key[:4]), int(key[5:])
+        for f in list(m.get('v', {})):
+            if int(f) in deleted:      # borrada desde una versión anterior
+                del m['v'][f]
+        for id_, x in m.pop('mv', {}).items():
+            cid = x.get('categoryId') or f"base-{x['row']}"
+            if x['row'] in deleted or (x['row'] == 0 and cid not in groups_ok):
+                continue
+            ledger['items'].append({'id': id_, 'year': year, 'month': month, 'date': x['date'], 'row': x['row'],
+                                    'categoryId': cid, 'description': x['description'], 'amount': x['amount']})
+            if x['row']:
+                ledger['bases'][ledger_key(year, month, x['row'])] = m.get('v', {}).get(str(x['row']))
+        for cid, v in m.pop('cb', {}).items():
+            if cid in groups_ok:
+                ledger.setdefault('customBases', {})[custom_key(year, month, cid)] = v
+        habitual = {f: v for f, v in m.get('inc', {}).items() if f in ('38', '39')}
+        if habitual:
+            ledger.setdefault('monthlyIncomes', {})[key] = habitual
+            for f in habitual:
+                del m['inc'][f]
+    ledger['_abierto'] = True
+    return ledger
+
+
+def fold_ledger(ledger):
+    """Inverso de unfold_ledger: devuelve lo que se escribe en el archivo."""
+    if not ledger.get('_abierto'):
+        return ledger
+    out = copy.deepcopy(ledger)
+    del out['_abierto']
+
+    def target(key, part):
+        return extra_data(out)['meses'].setdefault(key, {}).setdefault(part, {})
+    extra = lambda key: int(key[:4]) not in SHEETS
+    for key in [k for k in out['bases'] if extra(k)]:
+        target(key[:7], 'v')[key[8:]] = out['bases'].pop(key)
+    for i in [i for i in out['items'] if i['year'] not in SHEETS]:
+        target(income_key(i['year'], i['month']), 'mv')[i['id']] = {
+            'row': i['row'], 'categoryId': i.get('categoryId') or f"base-{i['row']}", 'date': i['date'],
+            'description': i['description'], 'amount': i['amount']}
+    out['items'] = [i for i in out['items'] if i['year'] in SHEETS]
+    for key in [k for k in out.get('customBases', {}) if extra(k)]:
+        target(key[:7], 'cb')[key[8:]] = out['customBases'].pop(key)
+    for key in [k for k in out.get('monthlyIncomes', {}) if extra(k)]:
+        target(key, 'inc').update(out['monthlyIncomes'].pop(key))
+    months = out.get('nube', {}).get('meses', {})
+    for m in months.values():
+        for part in list(m):
+            if isinstance(m[part], dict):
+                m[part] = {k: v for k, v in m[part].items() if v is not None}
+                if not m[part]:
+                    del m[part]
+    for key in [k for k, m in months.items() if not m]:
+        del months[key]
+    return out
+
+
+class Workbook(dict):
+    """Las hojas de 2028 en adelante se construyen a partir del historial."""
+    def __missing__(self, year):
+        if type(year) is not int or not valid_period(year):
+            raise KeyError(year)
+        ledger = load_ledger()
+        cells = {k: c for k, c in self[2027].items() if k[0] == 'A' or k == 'B39'}
+        for month in range(1, 13):
+            key, col = income_key(year, month), excel_column(month + 4)
+            m = ledger.get('nube', {}).get('meses', {}).get(key, {})
+            for row in range(9, 36):
+                value = (excel_value_for(ledger, year, month, row) if ledger_key(year, month, row) in ledger['bases']
+                         else m.get('v', {}).get(str(row)))
+                if value is not None:
+                    cells[f'{col}{row}'] = {'value': value, 'formula': False}
+            if m.get('inc', {}).get('40') is not None:
+                cells[f'{col}40'] = {'value': m['inc']['40'], 'formula': False}
+        self[year] = cells
+        return cells
+
+
+def bank_values(wb, ledger, year, month):
+    if year == 2026:
+        col = excel_column(month + 1)
+        return [as_float(value_of(wb['banks'], f'{col}{row}')) for row in (7, 8)]
+    e, key = ledger.get('nube', {}), income_key(year, month)
+    values = e.get('bancos', {}).get(key, {}) if year == 2027 else e.get('meses', {}).get(key, {}).get('bk', {})
+    return [as_float(values.get('a')), as_float(values.get('b'))]
+
+
+def written_comparison(wb, ledger):
+    """Saldos iniciales escritos: los de la tabla del Excel y, por encima, los de la aplicación."""
+    result = {}
+    for column in 'BCD':
+        text = str(value_of(wb['banks'], f'{column}11') or '').strip()
+        a, b = (as_float(value_of(wb['banks'], f'{column}{row}')) or 0 for row in (12, 13))
+        if text and (a > 0 or b > 0):
+            result[text[:-2] if text.endswith('.0') else text] = {'a': a, 'b': b}
+    for year, x in ledger.get('nube', {}).get('cmp', {}).items():
+        result[year] = {k: as_float(x.get(k)) for k in 'ab'}
+    return {y: x for y, x in result.items() if x['a'] is not None or x['b'] is not None}
+
+
+def bank_comparison(wb, ledger):
+    """Saldo al empezar cada año. Si no está escrito, vale el cierre de diciembre anterior."""
+    written = written_comparison(wb, ledger)
+    december = {}
+    for year in [2026, 2027, *extra_years(ledger)]:
+        a, b = bank_values(wb, ledger, year, 12)
+        if (a or 0) > 0 and (b or 0) > 0:
+            december[str(year + 1)] = {'a': a, 'b': b}
+    result = []
+    for year in sorted(set(written) | set(december)):
+        x, d = written.get(year, {}), december.get(year, {})
+        a, b = (x.get(k) if x.get(k) is not None else d.get(k, 0) for k in 'ab')
+        result.append({'year': year, 'caixa': a, 'sabadell': b, 'auto': year not in written})
+    return result
 
 
 def excel_column(n: int) -> str:
@@ -137,9 +295,9 @@ def read_workbook():
         if 'xl/sharedStrings.xml' in z.namelist():
             root = ET.fromstring(z.read('xl/sharedStrings.xml'))
             strings = [''.join(t.text or '' for t in node.iter(NS + 't')) for node in root.iter(NS + 'si')]
-        return {2026: read_sheet(z, SHEETS[2026], strings),
-                2027: read_sheet(z, SHEETS[2027], strings),
-                'banks': read_sheet(z, BANKS_SHEET, strings)}
+        return Workbook({2026: read_sheet(z, SHEETS[2026], strings),
+                         2027: read_sheet(z, SHEETS[2027], strings),
+                         'banks': read_sheet(z, BANKS_SHEET, strings)})
 
 
 def value_of(cells, cell):
@@ -216,13 +374,12 @@ def snapshot_legacy_incomes():
 
 
 def readable_info(year, month):
-    if year not in SHEETS or not 1 <= month <= 12:
+    if not valid_period(year, month):
         raise ValueError('Año o mes incorrecto.')
     wb = read_workbook()
     sheet = wb[year]
     bank = wb['banks']
     month_col = excel_column(month + 4)
-    bank_col = excel_column(month + 1)
     ledger = load_ledger()
     deleted = deleted_base_rows(ledger)
     categories = []
@@ -244,8 +401,8 @@ def readable_info(year, month):
         {'row': 40, 'name': 'Ingreso extra',
          'value': as_float(value_of(sheet, month_col + '40')), 'scope': 'extra'},
     ]
-    banks = [{'row': row, 'name': value_of(bank, 'A' + str(row)),
-              'value': as_float(value_of(bank, bank_col + str(row)))} for row in (7, 8)] if year == 2026 else []
+    banks = [{'row': row, 'name': value_of(bank, f'A{row}') or f'Cuenta {row - 6}', 'value': value}
+             for row, value in zip((7, 8), bank_values(wb, ledger, year, month))]
     ledger = load_ledger()
     custom_breakdown = custom_expenses(ledger, year, month)
     expense_total = round(sum(x['value'] or 0 for x in categories) +
@@ -253,7 +410,7 @@ def readable_info(year, month):
     income_total = round(sum(x['value'] or 0 for x in incomes), 2)
     return {'version': VERSION, 'year': year, 'month': month, 'monthName': MONTHS[month - 1],
             'categories': categories, 'customExpenseCategories':custom_breakdown, 'incomes': incomes, 'banks': banks,
-            'bankAvailable': year == 2026,
+            'years': available_years(ledger), 'bankComparison': bank_comparison(wb, ledger),
             'monthExpense': expense_total, 'monthlyIncome': income_total,
             'available': round(income_total - expense_total, 2),
             'workbook': XLSX.name,
@@ -261,7 +418,7 @@ def readable_info(year, month):
 
 
 def annual_summary(year: int):
-    if year not in SHEETS:
+    if not valid_period(year):
         raise ValueError('Año incorrecto.')
     wb = read_workbook()
     sheet = wb[year]
@@ -273,7 +430,6 @@ def annual_summary(year: int):
     expense_rows = [row for row in range(9, 36) if row not in deleted_base_rows(ledger)]
     for month in range(1, 13):
         month_col = excel_column(month + 4)
-        bank_col = excel_column(month + 1)
         expense_total = 0.0
         nonzero_expenses = 0
         for row in expense_rows:
@@ -297,11 +453,9 @@ def annual_summary(year: int):
         ingreso_habitual_2 = monthly_income(ledger, sheet, year, month, 38)
         income_total = ingreso_habitual_1 + ingreso_habitual_2 + extra_income
         bank_total = None
-        if year == 2026:
-            cuenta_1 = as_float(value_of(bank, bank_col + '7'))
-            cuenta_2 = as_float(value_of(bank, bank_col + '8'))
-            if not ((cuenta_1 in (None, 0)) and (cuenta_2 in (None, 0))):
-                bank_total = round((cuenta_1 or 0) + (cuenta_2 or 0), 2)
+        cuenta_1, cuenta_2 = bank_values(wb, ledger, year, month)
+        if cuenta_1 or cuenta_2:
+            bank_total = round((cuenta_1 or 0) + (cuenta_2 or 0), 2)
         recorded = bool(nonzero_expenses or abs(extra_income) > 1e-9 or bank_total is not None
                         or (income_key(year,month) in ledger.get('monthlyIncomes', {}) and
                             (abs(ingreso_habitual_2) > 1e-9 or abs(ingreso_habitual_1 - (as_float(value_of(sheet,'B39')) or 0)) > 1e-9)))
@@ -316,8 +470,8 @@ def annual_summary(year: int):
             'available': round(income_total - expense_total, 2),
             'pending': not recorded,
             'bankTotal': bank_total,
-            'bankCaixa': cuenta_1 if year == 2026 and bank_total is not None else None,
-            'bankSabadell': cuenta_2 if year == 2026 and bank_total is not None else None,
+            'bankCaixa': cuenta_1 if bank_total is not None else None,
+            'bankSabadell': cuenta_2 if bank_total is not None else None,
         })
     recorded_months = [m for m in months if not m['pending']]
     total_expenses = round(sum(m['expenses'] for m in recorded_months), 2)
@@ -343,16 +497,8 @@ def annual_summary(year: int):
             {'name': name, 'value': round(group_totals[name], 2)}
             for name, _ in GROUPS
         ],
-        'bankAvailable': year == 2026,
         'bankNames': [value_of(bank, 'A7') or 'Cuenta 1', value_of(bank, 'A8') or 'Cuenta 2'],
-        'bankComparison': [
-            {'year': str(value_of(bank, f'{column}11') or ''),
-             'caixa': as_float(value_of(bank, f'{column}12')) or 0,
-             'sabadell': as_float(value_of(bank, f'{column}13')) or 0}
-            for column in ('B','C','D')
-            if (as_float(value_of(bank, f'{column}12')) or 0) > 0
-            or (as_float(value_of(bank, f'{column}13')) or 0) > 0
-        ],
+        'bankComparison': bank_comparison(wb, ledger),
         'modified': datetime.fromtimestamp(XLSX.stat().st_mtime).strftime('%d/%m/%Y %H:%M'),
         'workbook': XLSX.name,
     }
@@ -466,7 +612,7 @@ def item_matches_category(item, category):
 
 def load_ledger():
     if not LEDGER.is_file():
-        return {'version': 1, 'bases': {}, 'items': [], 'categories': [], 'customBases': {}}
+        return {'version': 1, 'bases': {}, 'items': [], 'categories': [], 'customBases': {}, '_abierto': True}
     with LEDGER.open('r', encoding='utf-8') as f:
         data = json.load(f)
     if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('bases'), dict) or not isinstance(data.get('items'), list):
@@ -474,7 +620,7 @@ def load_ledger():
     if not isinstance(data.get('customBases',{}),dict):
         raise ValueError('Las cantidades de categorías personalizadas no son válidas.')
     deleted_base_rows(data)
-    return data
+    return unfold_ledger(data)
 
 
 def categories_for_ledger(ledger, year=2026, wb=None):
@@ -483,7 +629,7 @@ def categories_for_ledger(ledger, year=2026, wb=None):
     Los identificadores base-9 ... base-35 son estables para que las compras
     anteriores sigan enlazadas y se contabilicen en la misma celda del Excel.
     """
-    if year not in SHEETS:
+    if not valid_period(year):
         raise ValueError('Año incorrecto para la lista de gastos.')
     sheet = (wb if wb is not None else read_workbook())[year]
     entries = []
@@ -601,7 +747,7 @@ def category_impact(category_id):
     if category['builtIn']:
         row = category['row']
         raw_months = []
-        for year in SHEETS:
+        for year in [*SHEETS, *extra_years(ledger)]:
             for month in range(1, 13):
                 cell = excel_column(month+4)+str(row)
                 content = wb[year].get(cell, {})
@@ -659,12 +805,12 @@ def delete_category(payload):
         if impact['builtIn']:
             row = int(category_id.split('-')[1])
             wb = read_workbook()
-            for year in SHEETS:
+            for year in [*SHEETS, *extra_years(ledger)]:
                 for month in range(1, 13):
                     cell = excel_column(month+4)+str(row)
                     if wb[year].get(cell, {}).get('formula'):
                         raise ValueError('El Excel tiene fórmulas en esta categoría: no se ha borrado nada.')
-                    patches.setdefault(SHEETS[year], {})[cell] = None
+                    patches.setdefault(sheet_key(year), {})[cell] = None
                     ledger['bases'].pop(ledger_key(year, month, row), None)
             ledger.setdefault('deletedBaseCategories', []).append(row)
         else:
@@ -707,7 +853,7 @@ def check_detail_consistency(ledger, wb, year, month, row):
 
 
 def get_details(year, month):
-    if year not in SHEETS or month not in range(1,13):
+    if not valid_period(year, month):
         raise ValueError('Mes o año incorrectos.')
     ledger = load_ledger()
     wb = read_workbook()
@@ -772,7 +918,7 @@ def write_ledger_atomic(ledger):
     fd, name = tempfile.mkstemp(prefix='._Gastos_', suffix='.json', dir=str(XLSX.parent))
     try:
         with os.fdopen(fd,'w',encoding='utf-8') as f:
-            json.dump(ledger,f,ensure_ascii=False,indent=2)
+            json.dump(fold_ledger(ledger),f,ensure_ascii=False,indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(name, LEDGER)
@@ -786,8 +932,14 @@ def save_pair(patches, ledger=None):
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     BACKUPS.mkdir(exist_ok=True)
     xlsx_backup = BACKUPS / f'Cuentas_antes_{stamp}.xlsx'
+    # Los datos de años sin hoja en el Excel se guardan en el historial.
+    for sheet in [k for k in patches if k.startswith('nube:')]:
+        for address, amount in patches.pop(sheet).items():
+            month, row = column_number(address) - 4, re.search(r'\d+$', address).group()
+            m = extra_data(ledger)['meses'].setdefault(income_key(int(sheet[5:]), month), {})
+            m.setdefault('inc' if row == '40' else 'v', {})[row] = amount
     shutil.copy2(XLSX,xlsx_backup)
-    if ledger is not None and LEDGER.exists():
+    if LEDGER.exists():
         shutil.copy2(LEDGER,BACKUPS / f'Gastos_detallados_antes_{stamp}.json')
     checksum = XLSX.stat().st_mtime_ns
     try:
@@ -799,11 +951,44 @@ def save_pair(patches, ledger=None):
         if XLSX.is_file() and XLSX.read_bytes() != xlsx_backup.read_bytes():
             shutil.copy2(xlsx_backup,XLSX)
         raise
+    prune_backups()
+
+
+AUTO_BACKUP = re.compile(r'(?:Cuentas_antes|Gastos_detallados_antes(?:_categoria|_cambiar_grupo)?)_(\d{8}_\d{6}_\d{6})\.(?:xlsx|json)')
+
+
+def prune_backups():
+    """Limita SOLO las copias que se crean solas en cada guardado.
+
+    Quedan las 30 últimas, la última de cada uno de los 30 días más recientes con
+    cambios y la última de cada mes, sin límite de meses. Los ZIP y cualquier otro
+    archivo de la carpeta no se tocan nunca.
+    """
+    try:
+        groups = {}
+        for path in BACKUPS.iterdir():
+            match = AUTO_BACKUP.fullmatch(path.name)
+            if match and path.is_file():
+                groups.setdefault(match.group(1), []).append(path)
+        stamps = sorted(groups, reverse=True)
+        keep, days, months = set(stamps[:30]), set(), set()
+        for stamp in stamps:
+            if stamp[:8] not in days and len(days) < 30:
+                days.add(stamp[:8]); keep.add(stamp)
+            if stamp[:6] not in months:
+                months.add(stamp[:6]); keep.add(stamp)
+        for stamp in stamps:
+            if stamp not in keep:
+                for path in groups[stamp]:
+                    path.unlink()
+    except OSError as e:
+        # Limpiar es secundario: el guardado ya está hecho.
+        print('No se han podido limpiar copias antiguas:', e)
 
 
 def modify_detail(payload):
     year, month = int(payload.get('year',0)), int(payload.get('month',0))
-    if year not in SHEETS or not 1 <= month <= 12:
+    if not valid_period(year, month):
         raise ValueError('Mes o año incorrectos.')
     action = payload.get('action')
     if action not in ('add','edit','delete'):
@@ -862,14 +1047,14 @@ def modify_detail(payload):
             else:
                 ledger['items'].append(item)
         col = excel_column(month+4)
-        patches={SHEETS[year]:{col+str(r):excel_value_for(ledger,year,month,r) for r in affected_rows}} if affected_rows else {}
+        patches={sheet_key(year):{col+str(r):excel_value_for(ledger,year,month,r) for r in affected_rows}} if affected_rows else {}
         save_pair(patches,ledger)
     return {'ok':True,'data':readable_info(year,month),'details':get_details(year,month)}
 
 
 def save_data(payload):
     year, month = int(payload.get('year')), int(payload.get('month'))
-    if year not in SHEETS or not 1 <= month <= 12:
+    if not valid_period(year, month):
         raise ValueError("Año o mes incorrecto.")
     edits = payload.get('edits')
     if not isinstance(edits, dict) or not 0 < len(edits) <= 250:
@@ -879,6 +1064,8 @@ def save_data(payload):
     patches = {}
     custom_edits = {}
     income_edits = {}
+    comparison_edits = {}
+    bank_edits = {}
     for key, raw in edits.items():
         if not isinstance(key, str) or ':' not in key:
             raise ValueError('Campo inesperado.')
@@ -891,6 +1078,15 @@ def save_data(payload):
                 raise ValueError('Los gastos de una categoría no pueden ser negativos.')
             custom_edits[row_text] = val
             continue
+        if area == 'cmp':
+            match = re.fullmatch(r'(20\d\d):([ab])', row_text)
+            if not match:
+                raise ValueError('Año de comparación no válido.')
+            val = parse_amount(raw)
+            if val is not None and money(val) < 0:
+                raise ValueError('Los saldos no pueden ser negativos.')
+            comparison_edits[match.groups()] = val
+            continue
         if not row_text.isdigit():
             raise ValueError('Fila no válida.')
         row = int(row_text)
@@ -901,26 +1097,42 @@ def save_data(payload):
             income_edits[str(row)] = amount or '0.00'
             continue
         if area == 'expense' and 9 <= row <= 35:
-            sheet, address = SHEETS[year], f'{col}{row}'
+            sheet, address = sheet_key(year), f'{col}{row}'
         elif area == 'income' and row == 40:
-            sheet, address = SHEETS[year], f'{col}40'
-        elif area == 'bank' and year == 2026 and row in (7, 8):
-            sheet, address = BANKS_SHEET, f'{bankcol}{row}'
+            sheet, address = sheet_key(year), f'{col}40'
+        elif area == 'bank' and row in (7, 8):
+            sheet, address = (BANKS_SHEET if year == 2026 else None), f'{bankcol}{row}'
         else:
             raise ValueError(f'Campo no permitido: {key}')
         amount = parse_amount(raw)
         if area in ('income', 'bank') and amount is not None and Decimal(amount) < 0:
             raise ValueError('Ingresos y saldos bancarios no pueden ser negativos.')
-        patches.setdefault(sheet, {})[address] = amount
+        if sheet is None:
+            bank_edits['a' if row == 7 else 'b'] = amount
+        else:
+            patches.setdefault(sheet, {})[address] = amount
     with WRITE_LOCK:
         contents = read_workbook()
         ledger = load_ledger()
         deleted = deleted_base_rows(ledger)
-        for address in patches.get(SHEETS[year], {}):
+        for address in patches.get(sheet_key(year), {}):
             number = int(re.search(r'\d+$',address).group())
             if number in deleted:
                 raise ValueError('Esta categoría fue eliminada. No se puede modificar.')
-        ledger_modified = False
+        ledger_modified = year not in SHEETS
+        if bank_edits:
+            e = extra_data(ledger)
+            key = income_key(year, month)
+            target = e['bancos'].setdefault(key, {}) if year == 2027 else e['meses'].setdefault(key, {}).setdefault('bk', {})
+            target.update(bank_edits)
+            ledger_modified = True
+        if comparison_edits:
+            written = written_comparison(contents, ledger)
+            for (y, account), val in comparison_edits.items():
+                x = written.setdefault(y, {'a': None, 'b': None})
+                x[account] = as_float(val)
+                extra_data(ledger)['cmp'][y] = {k: None if v is None else format(money(v), 'f') for k, v in x.items()}
+            ledger_modified = True
         if income_edits:
             ledger.setdefault('monthlyIncomes', {}).setdefault(income_key(year,month), {}).update(income_edits)
             ledger_modified = True
@@ -938,18 +1150,18 @@ def save_data(payload):
             ledger.setdefault('customBases', {})[key] = format(base,'f') if total is not None else None
             ledger_modified = True
         for sheet_name, edits_sheet in patches.items():
-            current = contents[year] if sheet_name == SHEETS[year] else contents['banks']
+            current = contents[year] if sheet_name == sheet_key(year) else contents['banks']
             for addr in edits_sheet:
                 if current.get(addr, {}).get('formula'):
                     raise ValueError(f'La celda {addr} tiene una fórmula. No se ha modificado.')
         for row in range(9, 36):
             address = col + str(row)
-            if address not in patches.get(SHEETS[year],{}):
+            if address not in patches.get(sheet_key(year),{}):
                 continue
             key = ledger_key(year,month,row)
             if key in ledger['bases']:
                 check_detail_consistency(ledger,contents,year,month,row)
-                new_total = patches[SHEETS[year]][address]
+                new_total = patches[sheet_key(year)][address]
                 if new_total is None and details_total(ledger,year,month,row):
                     raise ValueError('No se puede borrar un total que tiene compras detalladas. Modifica el importe o elimina los movimientos.')
                 base = money(new_total) - details_total(ledger,year,month,row)
@@ -972,8 +1184,7 @@ def migrate_linked_categories():
     if not LEDGER.is_file():
         return
     with WRITE_LOCK:
-        with LEDGER.open('r', encoding='utf8') as f:
-            ledger = json.load(f)
+        ledger = load_ledger()
         legacy = [c for c in ledger.get('categories', []) if c.get('row') != 0]
         if not legacy:
             return
@@ -1038,6 +1249,22 @@ def _check_active(expected):
         raise ValueError('La contabilidad abierta ha cambiado. Vuelve a seleccionarla.')
     _activate_profile(current)
     return current
+
+
+def full_excel(name):
+    ledger = load_ledger()
+    years = sorted({y for y in (2026, 2027, datetime.now().year) if y >= 2026} | set(extra_years(ledger)))
+    data = {y: {'annual': annual_summary(y), 'info': [readable_info(y, m) for m in range(1, 13)],
+                'details': [get_details(y, m) for m in range(1, 13)]} for y in years}
+    annual = data[years[0]]['annual']
+    return excel_completo.crear(name, data, MONTHS, annual['bankComparison'], annual['bankNames'])
+
+
+def _open_file(path):
+    if sys.platform=='win32': os.startfile(str(path))
+    else:
+        import subprocess
+        subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
 
 def _choose_directory():
@@ -1133,7 +1360,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response({'error':'Acceso no autorizado.'},403)
             return
         u=urlparse(self.path)
-        known={'/api/save','/api/detail','/api/open','/api/exit','/api/profiles/select',
+        known={'/api/save','/api/detail','/api/open','/api/excel','/api/exit','/api/profiles/select',
                '/api/profiles/create','/api/profiles/rename','/api/profiles/delete','/api/profiles/folder','/api/backup','/api/backup/native',
                '/api/backup/import','/api/backup/restore','/api/categories/create','/api/categories/move','/api/categories/delete'}
         if u.path not in known:
@@ -1181,14 +1408,17 @@ class Handler(BaseHTTPRequestHandler):
                     elif u.path=='/api/categories/delete':
                         self.json_response(delete_category(obj))
                     elif u.path=='/api/open':
-                        if sys.platform=='win32': os.startfile(str(XLSX))
-                        elif sys.platform=='darwin':
-                            import subprocess
-                            subprocess.Popen(['open',str(XLSX)])
-                        else:
-                            import subprocess
-                            subprocess.Popen(['xdg-open',str(XLSX)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                        _open_file(XLSX)
                         self.json_response({'ok':True})
+                    elif u.path=='/api/excel':
+                        # Se rehace cada vez; es para consultar o imprimir. Los datos siguen en Cuentas.xlsx y el historial.
+                        dest=XLSX.parent/'Excel_completo.xlsx'
+                        try:
+                            write_bytes_atomic(dest,full_excel(active['name']))
+                        except PermissionError:
+                            raise PermissionError('Cierra Excel_completo.xlsx, que está abierto en Excel, y vuelve a intentarlo.')
+                        _open_file(dest)
+                        self.json_response({'ok':True,'path':str(dest)})
                     elif u.path=='/api/backup':
                         blob=PROFILES.make_backup(active['id'])
                         filename=f"Copia_Contabilidad_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
