@@ -1,7 +1,7 @@
 # Entrega Windows V0.3.15
 
 Parte de la V0.3.14, que sigue sin cambios en `version/v0.3.14-windows` y en su Release. `main` tampoco cambia.
-Pendiente de aprobación por el usuario.
+**Versión oficial**, aprobada por el usuario el 22/12/2026 tras probarla en su Windows.
 
 ## Cambios
 
